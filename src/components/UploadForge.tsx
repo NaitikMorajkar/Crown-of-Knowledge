@@ -60,8 +60,12 @@ export function UploadForge({
       });
 
       setLoadingStage(3);
-      const payload = (await response.json()) as QuestData & { error?: string };
-      if (!response.ok) {
+      const text = await response.text();
+      if (!response.ok || text.trim().startsWith('<')) {
+        throw new Error(`[${response.status}] ${text.trim().slice(0, 200)}`);
+      }
+      const payload = (JSON.parse(text)) as QuestData & { error?: string };
+      if (payload.error) {
         throw new Error(payload.error || 'Quest generation failed. Please try again.');
       }
 
