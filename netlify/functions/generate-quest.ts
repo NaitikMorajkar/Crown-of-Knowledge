@@ -57,8 +57,71 @@ function hasMetaViolation(text: string): boolean {
   return META_VIOLATION_REGEX.test(text);
 }
 
-const MODEL_FALLBACKS = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'llama-3.3-70b-versatile'];
-const TITLE_MODEL = 'openai/gpt-oss-20b';
+const PREFERRED_MODELS = [
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'qwen/qwen3-32b',
+  'llama-3.1-8b-instant',
+];
+
+const EXCLUDED_MODEL_PREFIXES = ['whisper', 'tts', 'guard', 'prompt-guard', 'embed'];
+
+function isExcludedModel(id: string): boolean {
+  return EXCLUDED_MODEL_PREFIXES.some((prefix) => id.toLowerCase().startsWith(prefix));
+}
+
+function getGroqApiKey(): string {
+  const apiKey = process.env.GROQ_API_KEY;
+  if (!apiKey || apiKey === 'MY_GROQ_API_KEY') {
+    throw new Error('GROQ_API_KEY is not configured.');
+  }
+  return apiKey;
+}
+
+async function fetchActiveChatModels(): Promise<string[]> {
+  const res = await fetch('https://api.groq.com/openai/v1/models', {
+    headers: { Authorization: `Bearer ${getGroqApiKey()}` },
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Groq models ${res.status}: ${errText.slice(0, 300)}`);
+  }
+  const data = await res.json();
+  const allIds = (data.data as Array<{ id?: string }> | undefined)
+    ?.map((m) => m.id)
+    .filter(Boolean) as string[] || [];
+  return allIds.filter((id) => !isExcludedModel(id));
+}
+
+let activeChatModelsCache: string[] | null = null;
+let activeChatModelsCacheTs = 0;
+
+async function getActiveChatModels(): Promise<string[]> {
+  const now = Date.now();
+  if (activeChatModelsCache && now - activeChatModelsCacheTs < 600_000) {
+    return activeChatModelsCache;
+  }
+  const models = await fetchActiveChatModels();
+  activeChatModelsCache = models;
+  activeChatModelsCacheTs = now;
+  return models;
+}
+
+function orderedCandidateModels(active: string[]): string[] {
+  const activeSet = new Set(active);
+  const ordered: string[] = [];
+  for (const preferred of PREFERRED_MODELS) {
+    if (activeSet.has(preferred)) {
+      ordered.push(preferred);
+    }
+  }
+  for (const model of active) {
+    if (!ordered.includes(model)) {
+      ordered.push(model);
+    }
+  }
+  return ordered;
+}
 
 function isModelOrRateLimitError(err: unknown): boolean {
   const e = err as { status?: number; code?: string; message?: string } | undefined;
@@ -71,52 +134,65 @@ function isModelOrRateLimitError(err: unknown): boolean {
   );
 }
 
-function getGroqApiKey(): string {
-  const apiKey = process.env.GROQ_API_KEY;
-  if (!apiKey || apiKey === 'MY_GROQ_API_KEY') {
-    throw new Error('GROQ_API_KEY is not configured.');
-  }
-  return apiKey;
-}
-
-async function groqFetch(systemPrompt: string, userPrompt: string, models: string[]): Promise<string> {
+async function groqFetch(
+  systemPrompt: string,
+  userPrompt: string,
+  models: string[],
+): Promise<string> {
   let lastError: unknown;
   for (const model of models) {
-    try {
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${getGroqApiKey()}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userPrompt },
-          ],
-          response_format: { type: 'json_object' },
-          temperature: 0.7,
-        }),
-      });
+    let responseFormatRejected = false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const useResponseFormat = attempt === 0;
+      try {
+        const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${getGroqApiKey()}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model,
+            messages: [
+              { role: 'system', content: systemPrompt },
+              { role: 'user', content: userPrompt },
+            ],
+            ...(useResponseFormat ? { response_format: { type: 'json_object' } } : {}),
+            temperature: 0.7,
+          }),
+        });
 
-      if (!res.ok) {
-        const errText = await res.text();
-        const err = new Error(`Groq API ${res.status}: ${errText.slice(0, 300)}`);
-        (err as { status?: number }).status = res.status;
-        throw err;
-      }
+        if (!res.ok) {
+          const errText = await res.text();
+          const err = new Error(`Groq API ${res.status}: ${errText.slice(0, 300)}`);
+          (err as { status?: number }).status = res.status;
+          throw err;
+        }
 
-      const data = await res.json();
-      const content = data.choices?.[0]?.message?.content;
-      if (typeof content === 'string' && content.length > 0) {
-        return content;
+        const data = await res.json();
+        const content = data.choices?.[0]?.message?.content;
+        if (typeof content === 'string' && content.length > 0) {
+          return content;
+        }
+        throw new Error('Empty response from Groq API.');
+      } catch (err) {
+        lastError = err;
+        if (responseFormatRejected && !useResponseFormat) {
+          break;
+        }
+        if (!isModelOrRateLimitError(err)) {
+          throw err;
+        }
+        const msg = (err as { message?: string }).message?.toLowerCase() ?? '';
+        if (
+          responseFormatRejected &&
+          !useResponseFormat &&
+          (msg.includes('response_format') || msg.includes('json_object'))
+        ) {
+          break;
+        }
+        responseFormatRejected = !useResponseFormat;
       }
-      throw new Error('Empty response from Groq API.');
-    } catch (err) {
-      lastError = err;
-      if (isModelOrRateLimitError(err)) continue;
-      throw err;
     }
   }
   throw lastError;
@@ -150,6 +226,8 @@ async function rewriteMetaDemon(
   subjectContext: string,
 ): Promise<GeneratedDemon> {
   try {
+    const active = await getActiveChatModels();
+    const candidates = orderedCandidateModels(active);
     const content = await groqFetch(
       ANTI_META_SYSTEM_INSTRUCTION,
       [
@@ -160,7 +238,7 @@ async function rewriteMetaDemon(
         `Domain context: ${subjectContext.slice(0, 1800)}`,
         `Return ONLY valid JSON with fields: question, options (4 strings), correctIndex (0-3), hint.`,
       ].join('\n'),
-      MODEL_FALLBACKS,
+      candidates,
     );
     const parsed = JSON.parse(content.trim()) as {
       question?: string;
@@ -214,7 +292,10 @@ async function generateChapterFromSection(
     `Return ONLY valid JSON matching this exact structure: { "sageTitle": "Chapter N: Sage of <Topic>", "sageBlessingText": "...", "sourceRange": "2-4 word topic summary", "demons": [ { "name": "...", "role": "...", "sourceRef": "...", "question": "...", "options": ["a","b","c","d"], "correctIndex": 0, "hint": "...", "passLine": "..." } ] }.`,
   ].join('\n');
 
-  const content = await withRetry(() => groqFetch(ANTI_META_SYSTEM_INSTRUCTION, userPrompt, MODEL_FALLBACKS), 3);
+  const active = await getActiveChatModels();
+  const candidates = orderedCandidateModels(active);
+
+  const content = await withRetry(() => groqFetch(ANTI_META_SYSTEM_INSTRUCTION, userPrompt, candidates), 3);
 
   const parsed = JSON.parse(content.trim()) as {
     sageTitle?: string;
@@ -296,10 +377,12 @@ async function generateChapterFromSection(
 async function generateQuestTitle(fileName: string, chapters: GeneratedChapter[]) {
   const chapterSummary = chapters.map((c) => c.sageTitle).join(', ');
   try {
+    const active = await getActiveChatModels();
+    const candidates = orderedCandidateModels(active);
     const content = await groqFetch(
       `Return ONLY a short, evocative 3-7 word fantasy quest title for a study game covering these chapters: ${chapterSummary}. No quotes, no explanation.`,
       '',
-      [TITLE_MODEL],
+      candidates,
     );
     const text = content.replace(/^["']|["']$/g, '').trim();
     return text || `Chronicles of ${fileName.replace(/\.[^.]+$/, '')}`;
@@ -331,19 +414,8 @@ export default async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
     if (url.searchParams.get('debug') === 'models') {
       try {
-        const res = await fetch('https://api.groq.com/openai/v1/models', {
-          headers: { Authorization: `Bearer ${getGroqApiKey()}` },
-        });
-        if (!res.ok) {
-          const errText = await res.text();
-          return new Response(JSON.stringify({ error: `Groq models ${res.status}: ${errText.slice(0, 200)}` }), {
-            status: 500,
-            headers: { 'Content-Type': 'application/json' },
-          });
-        }
-        const data = await res.json();
-        const modelIds = (data.data as Array<{ id?: string }> | undefined)?.map((m) => m.id) || [];
-        return new Response(JSON.stringify({ models: modelIds }), {
+        const active = await getActiveChatModels();
+        return new Response(JSON.stringify({ models: active }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
