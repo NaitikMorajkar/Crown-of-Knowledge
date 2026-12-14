@@ -57,6 +57,28 @@ function hasMetaViolation(text: string): boolean {
   return META_VIOLATION_REGEX.test(text);
 }
 
+function safeParseJson(raw: string): unknown {
+  let text = raw.trim();
+
+  // Strip markdown code fences
+  text = text.replace(/```json\s*/gi, '').replace(/```\s*$/gi, '').trim();
+
+  // Extract outermost { ... } if extra text precedes/follows
+  const first = text.indexOf('{');
+  const last = text.lastIndexOf('}');
+  if (first !== -1 && last !== -1 && last > first) {
+    text = text.slice(first, last + 1);
+  }
+
+  // Remove trailing commas before } or ]
+  text = text.replace(/,\s*}/g, '}').replace(/,\s*]/g, ']');
+
+  // Remove raw unescaped control characters inside strings
+  text = text.replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+
+  return JSON.parse(text);
+}
+
 const PREFERRED_MODELS = [
   'openai/gpt-oss-120b',
   'openai/gpt-oss-20b',
@@ -124,6 +146,7 @@ function orderedCandidateModels(active: string[]): string[] {
 }
 
 function isModelOrRateLimitError(err: unknown): boolean {
+  if (err instanceof SyntaxError) return true;
   const e = err as { status?: number; code?: string; message?: string } | undefined;
   const msg = (e?.message ?? String(err)).toLowerCase();
   const status = e?.status;
@@ -134,11 +157,11 @@ function isModelOrRateLimitError(err: unknown): boolean {
   );
 }
 
-async function groqFetch(
+async function groqFetchJson(
   systemPrompt: string,
   userPrompt: string,
   models: string[],
-): Promise<string> {
+): Promise<unknown> {
   let lastError: unknown;
   for (const model of models) {
     let responseFormatRejected = false;
@@ -158,7 +181,7 @@ async function groqFetch(
               { role: 'user', content: userPrompt },
             ],
             ...(useResponseFormat ? { response_format: { type: 'json_object' } } : {}),
-            temperature: 0.7,
+            temperature: 0.2,
           }),
         });
 
@@ -172,13 +195,16 @@ async function groqFetch(
         const data = await res.json();
         const content = data.choices?.[0]?.message?.content;
         if (typeof content === 'string' && content.length > 0) {
-          return content;
+          return safeParseJson(content);
         }
         throw new Error('Empty response from Groq API.');
       } catch (err) {
         lastError = err;
         if (responseFormatRejected && !useResponseFormat) {
           break;
+        }
+        if (err instanceof SyntaxError) {
+          continue;
         }
         if (!isModelOrRateLimitError(err)) {
           throw err;
@@ -193,6 +219,52 @@ async function groqFetch(
         }
         responseFormatRejected = !useResponseFormat;
       }
+    }
+  }
+  throw lastError;
+}
+
+async function groqFetchText(
+  systemPrompt: string,
+  userPrompt: string,
+  models: string[],
+): Promise<string> {
+  let lastError: unknown;
+  for (const model of models) {
+    try {
+      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${getGroqApiKey()}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: 0.2,
+        }),
+      });
+
+      if (!res.ok) {
+        const errText = await res.text();
+        const err = new Error(`Groq API ${res.status}: ${errText.slice(0, 300)}`);
+        (err as { status?: number }).status = res.status;
+        throw err;
+      }
+
+      const data = await res.json();
+      const content = data.choices?.[0]?.message?.content;
+      if (typeof content === 'string' && content.length > 0) {
+        return content;
+      }
+      throw new Error('Empty response from Groq API.');
+    } catch (err) {
+      lastError = err;
+      if (err instanceof SyntaxError) continue;
+      if (!isModelOrRateLimitError(err)) throw err;
     }
   }
   throw lastError;
@@ -228,7 +300,7 @@ async function rewriteMetaDemon(
   try {
     const active = await getActiveChatModels();
     const candidates = orderedCandidateModels(active);
-    const content = await groqFetch(
+    const parsed = await groqFetchJson(
       ANTI_META_SYSTEM_INSTRUCTION,
       [
         `Rewrite this quiz trial so it tests direct subject-matter knowledge with ZERO references to documents, pages, slides, notes, or text.`,
@@ -239,8 +311,7 @@ async function rewriteMetaDemon(
         `Return ONLY valid JSON with fields: question, options (4 strings), correctIndex (0-3), hint.`,
       ].join('\n'),
       candidates,
-    );
-    const parsed = JSON.parse(content.trim()) as {
+    ) as {
       question?: string;
       options?: string[];
       correctIndex?: number;
@@ -295,9 +366,7 @@ async function generateChapterFromSection(
   const active = await getActiveChatModels();
   const candidates = orderedCandidateModels(active);
 
-  const content = await withRetry(() => groqFetch(ANTI_META_SYSTEM_INSTRUCTION, userPrompt, candidates), 3);
-
-  const parsed = JSON.parse(content.trim()) as {
+  const parsed = await withRetry(() => groqFetchJson(ANTI_META_SYSTEM_INSTRUCTION, userPrompt, candidates), 3) as {
     sageTitle?: string;
     sageBlessingText?: string;
     sourceRange?: string;
@@ -379,7 +448,7 @@ async function generateQuestTitle(fileName: string, chapters: GeneratedChapter[]
   try {
     const active = await getActiveChatModels();
     const candidates = orderedCandidateModels(active);
-    const content = await groqFetch(
+    const content = await groqFetchText(
       `Return ONLY a short, evocative 3-7 word fantasy quest title for a study game covering these chapters: ${chapterSummary}. No quotes, no explanation.`,
       '',
       candidates,
