@@ -68,6 +68,38 @@ function hasMetaViolation(text: string): boolean {
   return META_VIOLATION_REGEX.test(text);
 }
 
+const MODEL_FALLBACKS = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash-lite', 'gemini-1.5-flash'];
+
+function isModelNotFoundError(err: unknown): boolean {
+  const e = err as { status?: number; code?: string; message?: string } | undefined;
+  const msg = (e?.message ?? String(err)).toLowerCase();
+  const code = e?.code;
+  const status = e?.status;
+  return (
+    code === 'unknown_model' ||
+    status === 404 ||
+    /unknown_model|model not found|unsupported model|unable to find suitable provider/i.test(msg)
+  );
+}
+
+async function generateContentWithFallback(
+  ai: GoogleGenAI,
+  contents: any,
+  config?: any,
+): Promise<{ text?: string }> {
+  let lastError: unknown;
+  for (const model of MODEL_FALLBACKS) {
+    try {
+      return await withRetry(() => ai.models.generateContent({ model, contents, config }), 3);
+    } catch (err) {
+      lastError = err;
+      if (isModelNotFoundError(err)) continue;
+      throw err;
+    }
+  }
+  throw lastError;
+}
+
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
@@ -75,14 +107,15 @@ function getGeminiClient(): GoogleGenAI {
       'GEMINI_API_KEY is not configured. Please set your Gemini API key in Settings > Secrets.',
     );
   }
-  return new GoogleGenAI({
+  const config: { apiKey: string; baseUrl?: string; httpOptions?: { headers: Record<string, string> } } = {
     apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+  };
+  if (process.env.GEMINI_BASE_URL) {
+    config.baseUrl = process.env.GEMINI_BASE_URL;
+  } else {
+    config.httpOptions = { headers: { 'User-Agent': 'aistudio-build' } };
+  }
+  return new GoogleGenAI(config);
 }
 
 async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
@@ -92,6 +125,7 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
       return await fn();
     } catch (err) {
       lastError = err;
+      if (isModelNotFoundError(err)) throw err;
       if (attempt < maxAttempts) {
         const delayMs = 600 * Math.pow(2, attempt - 1);
         await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -113,16 +147,13 @@ async function rewriteMetaDemon(
   subjectContext: string,
 ): Promise<GeneratedDemon> {
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: [
+    const response = await generateContentWithFallback(ai, [
         `Rewrite this quiz trial so it tests direct subject-matter knowledge with ZERO references to documents, pages, slides, notes, or text.`,
         `Original question: ${demon.question}`,
         `Original options: ${demon.options.join(' | ')}`,
         `Original hint: ${demon.hint}`,
         `Domain context: ${subjectContext.slice(0, 1800)}`,
-      ].join('\n'),
-      config: {
+      ].join('\n'), {
         systemInstruction: ANTI_META_SYSTEM_INSTRUCTION,
         responseMimeType: 'application/json',
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -136,8 +167,7 @@ async function rewriteMetaDemon(
           },
           required: ['question', 'options', 'correctIndex', 'hint'],
         },
-      },
-    });
+      });
     const parsed = JSON.parse((response.text ?? '{}').trim()) as {
       question?: string;
       options?: string[];
@@ -190,67 +220,61 @@ async function generateChapterFromSection(
     combinedText,
   ].join('\n');
 
-  const response = await withRetry(() =>
-    ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: prompt,
-      config: {
-        systemInstruction: ANTI_META_SYSTEM_INSTRUCTION,
-        responseMimeType: 'application/json',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            sageTitle: {
-              type: Type.STRING,
-              description: `Title formatted as "Chapter ${section.sectionIndex}: Sage of <Subject Topic>"`,
-            },
-            sageBlessingText: {
-              type: Type.STRING,
-              description: 'A 1-2 sentence inspiring blessing from the Ancient Sage to King Aldric.',
-            },
-            sourceRange: {
-              type: Type.STRING,
-              description: '2-4 word summary of the core domain topics in this chapter.',
-            },
-            demons: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  name: { type: Type.STRING },
-                  role: { type: Type.STRING },
-                  sourceRef: {
-                    type: Type.STRING,
-                    description: 'Short 1-3 word subject subtopic (never Page X or Slide X).',
-                  },
-                  question: { type: Type.STRING },
-                  options: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                  },
-                  correctIndex: { type: Type.INTEGER },
-                  hint: { type: Type.STRING },
-                  passLine: { type: Type.STRING },
-                },
-                required: [
-                  'name',
-                  'role',
-                  'sourceRef',
-                  'question',
-                  'options',
-                  'correctIndex',
-                  'hint',
-                  'passLine',
-                ],
+  const response = await generateContentWithFallback(ai, prompt, {
+    systemInstruction: ANTI_META_SYSTEM_INSTRUCTION,
+    responseMimeType: 'application/json',
+    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        sageTitle: {
+          type: Type.STRING,
+          description: `Title formatted as "Chapter ${section.sectionIndex}: Sage of <Subject Topic>"`,
+        },
+        sageBlessingText: {
+          type: Type.STRING,
+          description: 'A 1-2 sentence inspiring blessing from the Ancient Sage to King Aldric.',
+        },
+        sourceRange: {
+          type: Type.STRING,
+          description: '2-4 word summary of the core domain topics in this chapter.',
+        },
+        demons: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              name: { type: Type.STRING },
+              role: { type: Type.STRING },
+              sourceRef: {
+                type: Type.STRING,
+                description: 'Short 1-3 word subject subtopic (never Page X or Slide X).',
               },
+              question: { type: Type.STRING },
+              options: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              correctIndex: { type: Type.INTEGER },
+              hint: { type: Type.STRING },
+              passLine: { type: Type.STRING },
             },
+            required: [
+              'name',
+              'role',
+              'sourceRef',
+              'question',
+              'options',
+              'correctIndex',
+              'hint',
+              'passLine',
+            ],
           },
-          required: ['sageTitle', 'sageBlessingText', 'sourceRange', 'demons'],
         },
       },
-    }),
-  );
+      required: ['sageTitle', 'sageBlessingText', 'sourceRange', 'demons'],
+    },
+  });
 
   const rawText = (response.text ?? '{}').trim();
   const parsed = JSON.parse(rawText) as {
@@ -334,12 +358,8 @@ async function generateChapterFromSection(
 async function generateQuestTitle(ai: GoogleGenAI, fileName: string, chapters: GeneratedChapter[]) {
   const chapterSummary = chapters.map((c) => c.sageTitle).join(', ');
   try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: `Create a short, evocative 3-7 word fantasy quest title for a study game covering these chapters: ${chapterSummary}. Return ONLY the title string, no quotes.`,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
+    const response = await generateContentWithFallback(ai, `Create a short, evocative 3-7 word fantasy quest title for a study game covering these chapters: ${chapterSummary}. Return ONLY the title string, no quotes.`, {
+      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
     });
     const text = (response.text ?? '').replace(/^["']|["']$/g, '').trim();
     return text || `Chronicles of ${fileName.replace(/\.[^.]+$/, '')}`;
@@ -357,6 +377,7 @@ async function startServer() {
   });
 
   app.post('/api/generate-quest', async (req, res) => {
+    let ai: GoogleGenAI | undefined = undefined;
     try {
       const body = req.body as GenerateQuestBody;
       const fileName = typeof body.fileName === 'string' ? body.fileName.trim() : 'Study_Notes';
@@ -367,7 +388,20 @@ async function startServer() {
         return;
       }
 
-      const ai = getGeminiClient();
+      if (req.query.debug === 'models') {
+        ai = getGeminiClient();
+        try {
+          const models = await ai!.models.list();
+          const modelIds = (models as { models?: Array<{ name?: string }> }).models?.map((m) => m.name) || [];
+          res.status(200).json({ models: modelIds });
+          return;
+        } catch (err) {
+          res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+          return;
+        }
+      }
+
+      ai = getGeminiClient();
       const totalChapters = sections.length;
 
       const chapters: GeneratedChapter[] = new Array(totalChapters);
@@ -378,7 +412,7 @@ async function startServer() {
         const results = await Promise.all(
           batch.map((sec, offset) =>
             generateChapterFromSection(
-              ai,
+              ai!,
               sec,
               totalChapters,
               i + offset === totalChapters - 1,
@@ -390,7 +424,7 @@ async function startServer() {
         });
       }
 
-      const questTitle = await generateQuestTitle(ai, fileName, chapters);
+      const questTitle = await generateQuestTitle(ai!, fileName, chapters);
 
       res.json({
         questTitle,
@@ -403,9 +437,18 @@ async function startServer() {
       });
     } catch (error) {
       const errObj = error as { status?: number; message?: string };
-      const message =
+      let message =
         errObj?.message || 'Failed to generate quest trials from your study document.';
       const status = typeof errObj?.status === 'number' && errObj.status >= 400 ? errObj.status : 500;
+      try {
+        if (ai) {
+          const models = await ai.models.list();
+          const modelIds = (models as { models?: Array<{ name?: string }> }).models?.map((m) => m.name) || [];
+          message += ` | Supported models: ${modelIds.join(', ')}`;
+        }
+      } catch {
+        // ignore model-list errors
+      }
       res.status(status).json({ error: message });
     }
   });
