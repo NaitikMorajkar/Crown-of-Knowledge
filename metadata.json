@@ -1,0 +1,6 @@
+{
+  "name": "Crown of Knowledge",
+  "description": "Turn PDF, DOCX, and PPTX study documents into a 3D animated fantasy rescue adventure where every concept becomes a Demon quiz trial.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
