@@ -1,4 +1,3 @@
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'fs';
@@ -68,54 +67,69 @@ function hasMetaViolation(text: string): boolean {
   return META_VIOLATION_REGEX.test(text);
 }
 
-const MODEL_FALLBACKS = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-2.5-flash-lite', 'gemini-1.5-flash'];
+const MODEL_FALLBACKS = ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'llama-3.3-70b-versatile'];
+const TITLE_MODEL = 'openai/gpt-oss-20b';
 
-function isModelNotFoundError(err: unknown): boolean {
+function isModelOrRateLimitError(err: unknown): boolean {
   const e = err as { status?: number; code?: string; message?: string } | undefined;
   const msg = (e?.message ?? String(err)).toLowerCase();
-  const code = e?.code;
   const status = e?.status;
   return (
-    code === 'unknown_model' ||
-    status === 404 ||
-    /unknown_model|model not found|unsupported model|unable to find suitable provider/i.test(msg)
+    status === 400 ||
+    status === 429 ||
+    /unknown_model|model not found|unsupported model|rate limit|quota|unable to find suitable provider/i.test(msg)
   );
 }
 
-async function generateContentWithFallback(
-  ai: GoogleGenAI,
-  contents: any,
-  config?: any,
-): Promise<{ text?: string }> {
+function getGroqApiKey(): string {
+  const apiKey = process.env.GROQ_API_KEY;
+  if (!apiKey || apiKey === 'MY_GROQ_API_KEY') {
+    throw new Error('GROQ_API_KEY is not configured.');
+  }
+  return apiKey;
+}
+
+async function groqFetch(systemPrompt: string, userPrompt: string, models: string[]): Promise<string> {
   let lastError: unknown;
-  for (const model of MODEL_FALLBACKS) {
+  for (const model of models) {
     try {
-      return await withRetry(() => ai.models.generateContent({ model, contents, config }), 3);
+      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${getGroqApiKey()}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          response_format: { type: 'json_object' },
+          temperature: 0.7,
+        }),
+      });
+
+      if (!res.ok) {
+        const errText = await res.text();
+        const err = new Error(`Groq API ${res.status}: ${errText.slice(0, 300)}`);
+        (err as { status?: number }).status = res.status;
+        throw err;
+      }
+
+      const data = await res.json();
+      const content = data.choices?.[0]?.message?.content;
+      if (typeof content === 'string' && content.length > 0) {
+        return content;
+      }
+      throw new Error('Empty response from Groq API.');
     } catch (err) {
       lastError = err;
-      if (isModelNotFoundError(err)) continue;
+      if (isModelOrRateLimitError(err)) continue;
       throw err;
     }
   }
   throw lastError;
-}
-
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    throw new Error(
-      'GEMINI_API_KEY is not configured. Please set your Gemini API key in Settings > Secrets.',
-    );
-  }
-  const config: { apiKey: string; baseUrl?: string; httpOptions?: { headers: Record<string, string> } } = {
-    apiKey,
-  };
-  if (process.env.GEMINI_BASE_URL) {
-    config.baseUrl = process.env.GEMINI_BASE_URL;
-  } else {
-    config.httpOptions = { headers: { 'User-Agent': 'aistudio-build' } };
-  }
-  return new GoogleGenAI(config);
 }
 
 async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
@@ -125,7 +139,7 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
       return await fn();
     } catch (err) {
       lastError = err;
-      if (isModelNotFoundError(err)) throw err;
+      if (isModelOrRateLimitError(err)) throw err;
       if (attempt < maxAttempts) {
         const delayMs = 600 * Math.pow(2, attempt - 1);
         await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -142,33 +156,23 @@ function assignBiome(chapterNum: number, totalChapters: number): 'forest' | 'bri
 }
 
 async function rewriteMetaDemon(
-  ai: GoogleGenAI,
   demon: GeneratedDemon,
   subjectContext: string,
 ): Promise<GeneratedDemon> {
   try {
-    const response = await generateContentWithFallback(ai, [
+    const content = await groqFetch(
+      ANTI_META_SYSTEM_INSTRUCTION,
+      [
         `Rewrite this quiz trial so it tests direct subject-matter knowledge with ZERO references to documents, pages, slides, notes, or text.`,
         `Original question: ${demon.question}`,
         `Original options: ${demon.options.join(' | ')}`,
         `Original hint: ${demon.hint}`,
         `Domain context: ${subjectContext.slice(0, 1800)}`,
-      ].join('\n'), {
-        systemInstruction: ANTI_META_SYSTEM_INSTRUCTION,
-        responseMimeType: 'application/json',
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            question: { type: Type.STRING },
-            options: { type: Type.ARRAY, items: { type: Type.STRING } },
-            correctIndex: { type: Type.INTEGER },
-            hint: { type: Type.STRING },
-          },
-          required: ['question', 'options', 'correctIndex', 'hint'],
-        },
-      });
-    const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        `Return ONLY valid JSON with fields: question, options (4 strings), correctIndex (0-3), hint.`,
+      ].join('\n'),
+      MODEL_FALLBACKS,
+    );
+    const parsed = JSON.parse(content.trim()) as {
       question?: string;
       options?: string[];
       correctIndex?: number;
@@ -194,7 +198,6 @@ async function rewriteMetaDemon(
 }
 
 async function generateChapterFromSection(
-  ai: GoogleGenAI,
   section: ParsedSectionInput,
   totalChapters: number,
   isFinalChapter: boolean,
@@ -207,7 +210,7 @@ async function generateChapterFromSection(
 
   const targetCount = Math.min(Math.max(section.units.length + 1, 3), 6);
 
-  const prompt = [
+  const userPrompt = [
     `Create Chapter ${section.sectionIndex} of "Crown of Knowledge" covering ALL substantive concepts in the subject excerpt below.`,
     `Generate ${targetCount} sequential Demon encounters (between 3 and 6).`,
     `Every question MUST directly test domain knowledge (mechanisms, definitions, formulas, relationships, or applications). NEVER reference "the text", "the document", "the notes", "Page X", or "Slide X".`,
@@ -218,66 +221,12 @@ async function generateChapterFromSection(
     ``,
     `SUBJECT EXCERPT:`,
     combinedText,
+    `Return ONLY valid JSON matching this exact structure: { "sageTitle": "Chapter N: Sage of <Topic>", "sageBlessingText": "...", "sourceRange": "2-4 word topic summary", "demons": [ { "name": "...", "role": "...", "sourceRef": "...", "question": "...", "options": ["a","b","c","d"], "correctIndex": 0, "hint": "...", "passLine": "..." } ] }.`,
   ].join('\n');
 
-  const response = await generateContentWithFallback(ai, prompt, {
-    systemInstruction: ANTI_META_SYSTEM_INSTRUCTION,
-    responseMimeType: 'application/json',
-    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-    responseSchema: {
-      type: Type.OBJECT,
-      properties: {
-        sageTitle: {
-          type: Type.STRING,
-          description: `Title formatted as "Chapter ${section.sectionIndex}: Sage of <Subject Topic>"`,
-        },
-        sageBlessingText: {
-          type: Type.STRING,
-          description: 'A 1-2 sentence inspiring blessing from the Ancient Sage to King Aldric.',
-        },
-        sourceRange: {
-          type: Type.STRING,
-          description: '2-4 word summary of the core domain topics in this chapter.',
-        },
-        demons: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              name: { type: Type.STRING },
-              role: { type: Type.STRING },
-              sourceRef: {
-                type: Type.STRING,
-                description: 'Short 1-3 word subject subtopic (never Page X or Slide X).',
-              },
-              question: { type: Type.STRING },
-              options: {
-                type: Type.ARRAY,
-                items: { type: Type.STRING },
-              },
-              correctIndex: { type: Type.INTEGER },
-              hint: { type: Type.STRING },
-              passLine: { type: Type.STRING },
-            },
-            required: [
-              'name',
-              'role',
-              'sourceRef',
-              'question',
-              'options',
-              'correctIndex',
-              'hint',
-              'passLine',
-            ],
-          },
-        },
-      },
-      required: ['sageTitle', 'sageBlessingText', 'sourceRange', 'demons'],
-    },
-  });
+  const content = await withRetry(() => groqFetch(ANTI_META_SYSTEM_INSTRUCTION, userPrompt, MODEL_FALLBACKS), 3);
 
-  const rawText = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(rawText) as {
+  const parsed = JSON.parse(content.trim()) as {
     sageTitle?: string;
     sageBlessingText?: string;
     sourceRange?: string;
@@ -330,14 +279,13 @@ async function generateChapterFromSection(
     };
   });
 
-  // Enforce anti-meta-question guard across all generated items
   normalizedDemons = await Promise.all(
     normalizedDemons.map((demon) => {
       const violated =
         hasMetaViolation(demon.question) ||
         hasMetaViolation(demon.hint) ||
         demon.options.some((o) => hasMetaViolation(o));
-      return violated ? rewriteMetaDemon(ai, demon, combinedText) : Promise.resolve(demon);
+      return violated ? rewriteMetaDemon(demon, combinedText) : Promise.resolve(demon);
     }),
   );
 
@@ -355,13 +303,15 @@ async function generateChapterFromSection(
   };
 }
 
-async function generateQuestTitle(ai: GoogleGenAI, fileName: string, chapters: GeneratedChapter[]) {
+async function generateQuestTitle(fileName: string, chapters: GeneratedChapter[]) {
   const chapterSummary = chapters.map((c) => c.sageTitle).join(', ');
   try {
-    const response = await generateContentWithFallback(ai, `Create a short, evocative 3-7 word fantasy quest title for a study game covering these chapters: ${chapterSummary}. Return ONLY the title string, no quotes.`, {
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-    });
-    const text = (response.text ?? '').replace(/^["']|["']$/g, '').trim();
+    const content = await groqFetch(
+      `Return ONLY a short, evocative 3-7 word fantasy quest title for a study game covering these chapters: ${chapterSummary}. No quotes, no explanation.`,
+      '',
+      [TITLE_MODEL],
+    );
+    const text = content.replace(/^["']|["']$/g, '').trim();
     return text || `Chronicles of ${fileName.replace(/\.[^.]+$/, '')}`;
   } catch {
     return `Chronicles of ${fileName.replace(/\.[^.]+$/, '')}`;
@@ -377,7 +327,6 @@ async function startServer() {
   });
 
   app.post('/api/generate-quest', async (req, res) => {
-    let ai: GoogleGenAI | undefined = undefined;
     try {
       const body = req.body as GenerateQuestBody;
       const fileName = typeof body.fileName === 'string' ? body.fileName.trim() : 'Study_Notes';
@@ -389,10 +338,17 @@ async function startServer() {
       }
 
       if (req.query.debug === 'models') {
-        ai = getGeminiClient();
         try {
-          const models = await ai!.models.list();
-          const modelIds = (models as { models?: Array<{ name?: string }> }).models?.map((m) => m.name) || [];
+          const groqRes = await fetch('https://api.groq.com/openai/v1/models', {
+            headers: { Authorization: `Bearer ${getGroqApiKey()}` },
+          });
+          if (!groqRes.ok) {
+            const errText = await groqRes.text();
+            res.status(500).json({ error: `Groq models ${groqRes.status}: ${errText.slice(0, 200)}` });
+            return;
+          }
+          const data = await groqRes.json();
+          const modelIds = (data.data as Array<{ id?: string }> | undefined)?.map((m) => m.id) || [];
           res.status(200).json({ models: modelIds });
           return;
         } catch (err) {
@@ -401,18 +357,16 @@ async function startServer() {
         }
       }
 
-      ai = getGeminiClient();
       const totalChapters = sections.length;
 
       const chapters: GeneratedChapter[] = new Array(totalChapters);
-      const concurrency = 3;
+      const concurrency = 6;
 
       for (let i = 0; i < totalChapters; i += concurrency) {
         const batch = sections.slice(i, i + concurrency);
         const results = await Promise.all(
           batch.map((sec, offset) =>
             generateChapterFromSection(
-              ai!,
               sec,
               totalChapters,
               i + offset === totalChapters - 1,
@@ -424,7 +378,7 @@ async function startServer() {
         });
       }
 
-      const questTitle = await generateQuestTitle(ai!, fileName, chapters);
+      const questTitle = await generateQuestTitle(fileName, chapters);
 
       res.json({
         questTitle,
@@ -437,18 +391,9 @@ async function startServer() {
       });
     } catch (error) {
       const errObj = error as { status?: number; message?: string };
-      let message =
+      const message =
         errObj?.message || 'Failed to generate quest trials from your study document.';
       const status = typeof errObj?.status === 'number' && errObj.status >= 400 ? errObj.status : 500;
-      try {
-        if (ai) {
-          const models = await ai.models.list();
-          const modelIds = (models as { models?: Array<{ name?: string }> }).models?.map((m) => m.name) || [];
-          message += ` | Supported models: ${modelIds.join(', ')}`;
-        }
-      } catch {
-        // ignore model-list errors
-      }
       res.status(status).json({ error: message });
     }
   });
